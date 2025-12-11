@@ -7,6 +7,10 @@ import com.nimbusds.jwt.PlainJWT;
 import org.apache.commons.lang.StringUtils;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
+import org.wso2.carbon.context.PrivilegedCarbonContext;
+import org.wso2.carbon.identity.application.authentication.framework.exception.UserIdNotFoundException;
+import org.wso2.carbon.identity.application.authentication.framework.model.AuthenticatedUser;
+import org.wso2.carbon.identity.core.util.IdentityTenantUtil;
 import org.wso2.carbon.identity.oauth.config.OAuthServerConfiguration;
 import org.wso2.carbon.identity.oauth.dao.OAuthAppDO;
 import org.wso2.carbon.identity.oauth2.IdentityOAuth2Exception;
@@ -16,6 +20,13 @@ import org.wso2.carbon.identity.oauth2.model.RequestParameter;
 import org.wso2.carbon.identity.oauth2.token.JWTTokenIssuer;
 import org.wso2.carbon.identity.oauth2.token.OAuthTokenReqMessageContext;
 import org.wso2.carbon.identity.oauth2.token.handlers.claims.JWTAccessTokenClaimProvider;
+import org.wso2.carbon.identity.role.v2.mgt.core.RoleManagementService;
+import org.wso2.carbon.identity.role.v2.mgt.core.exception.IdentityRoleManagementException;
+import org.wso2.carbon.identity.role.v2.mgt.core.model.RoleBasicInfo;
+import org.wso2.carbon.user.api.UserRealm;
+import org.wso2.carbon.user.api.UserStoreException;
+import org.wso2.carbon.user.api.UserStoreManager;
+import org.wso2.carbon.user.core.service.RealmService;
 
 import java.util.*;
 
@@ -100,28 +111,33 @@ public class ExtendedJWTTokenIssuer extends JWTTokenIssuer {
 
             // Add user roles to the token in the required format
 
-            // Get the roles from the claim set
-            List<String> rolesList = getRolesList(jwtClaimsSet);
+            // Get the application roles from the claim set
+            List<String> applicationRolesSet = getRolesListFromClaimSet(jwtClaimsSet);
 
-            if (!rolesList.isEmpty()) {
+            if (!applicationRolesSet.isEmpty()) {
                 // Build nested realm_access structure
                 Map<String, Object> realmAccess = new HashMap<>();
-                realmAccess.put(ROLES_ATTRIBUTE, rolesList);
+                realmAccess.put(ROLES_ATTRIBUTE, applicationRolesSet);
                 // Add the "realm_access" claim to the JWT
                 jwtClaimsSetBuilder.claim(CUSTOM_REALM_ACCESS_ATTRIBUTE, realmAccess);
+            }
 
+            // Get the organization roles from the roles v2 service
+            List<String> organizationRolesList = getOrganizationRolesOfUser(request);
+
+            if (!organizationRolesList.isEmpty()) {
                 // Build nested resource_access structure
                 Map<String, Object> apimAccess = new HashMap<>();
-                apimAccess.put(ROLES_ATTRIBUTE, rolesList);
+                apimAccess.put(ROLES_ATTRIBUTE, organizationRolesList);
                 Map<String, Object> resourceAccess = new HashMap<>();
                 resourceAccess.put(CUSTOM_APIM_ATTRIBUTE, apimAccess);
                 // Add the "resource_access" claim to the JWT
                 jwtClaimsSetBuilder.claim(CUSTOM_RESOURCE_ACCESS_ATTRIBUTE, resourceAccess);
             }
-        }
 
-        // Remove original 'roles' claim from the JWT token
-        jwtClaimsSetBuilder.claim(ROLES_ATTRIBUTE, null);
+            // Remove original 'roles' claim from the JWT token
+            jwtClaimsSetBuilder.claim(ROLES_ATTRIBUTE, null);
+        }
 
         // -- END OF CUSTOM CODE --
 
@@ -140,7 +156,7 @@ public class ExtendedJWTTokenIssuer extends JWTTokenIssuer {
         return OAuth2ServiceComponentHolder.getInstance().getJWTAccessTokenClaimProviders();
     }
 
-    private List<String> getRolesList(JWTClaimsSet jwtClaimsSet) {
+    private List<String> getRolesListFromClaimSet(JWTClaimsSet jwtClaimsSet) {
 
         Object roleClaimObject = jwtClaimsSet.getClaim(ROLES_ATTRIBUTE);
         List<String> rolesList = new ArrayList<>();
@@ -159,5 +175,34 @@ public class ExtendedJWTTokenIssuer extends JWTTokenIssuer {
         }
 
         return rolesList;
+    }
+
+    private List<String> getOrganizationRolesOfUser(OAuthTokenReqMessageContext request) throws IdentityOAuth2Exception {
+
+        AuthenticatedUser authenticatedUser = request.getAuthorizedUser();
+        if (authenticatedUser == null) {
+            throw new IdentityOAuth2Exception("Authenticated user is null for the request.");
+        }
+
+        RoleManagementService roleV2Service = (RoleManagementService) PrivilegedCarbonContext.getThreadLocalCarbonContext()
+                .getOSGiService(RoleManagementService.class, null);
+
+        try {
+            List<RoleBasicInfo> rolesListWithInfo =
+                    roleV2Service.getRoleListOfUser(authenticatedUser.getUserId(), authenticatedUser.getTenantDomain());
+            List<String> roles = new ArrayList<>();
+            for (RoleBasicInfo roleBasicInfo : rolesListWithInfo) {
+                if ("organization".equals(roleBasicInfo.getAudience())) {
+                    roles.add(roleBasicInfo.getName());
+                }
+            }
+            return roles;
+        } catch (IdentityRoleManagementException | UserIdNotFoundException e) {
+            if (log.isDebugEnabled()) {
+                log.debug("Error while retrieving user roles " + e);
+            }
+
+            return new ArrayList<>();
+        }
     }
 }
